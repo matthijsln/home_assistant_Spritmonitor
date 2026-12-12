@@ -1,15 +1,16 @@
 # Contenido para: sensor.py
 
 import logging
+import re
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.const import UnitOfEnergy
-from datetime import datetime
+from datetime import date, datetime
 
 from .const import (
     DOMAIN, MANUFACTURER, CONF_VEHICLE_TYPE, CONF_CURRENCY, 
-    CONF_VEHICLE_ID, COST_REFERENCE_DISTANCE, TANK_TYPE_ELECTRICITY, TANK_TYPE_ADBLUE, VEHICLE_TYPE_COMBUSTION, VEHICLE_TYPE_ELECTRIC, VEHICLE_TYPE_PHEV
+    CONF_VEHICLE_ID, COST_REFERENCE_DISTANCE, TANK_TYPE_ELECTRICITY, TANK_TYPE_ADBLUE, TIRE_TYPES, VEHICLE_TYPE_COMBUSTION, VEHICLE_TYPE_ELECTRIC, VEHICLE_TYPE_PHEV
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -231,6 +232,189 @@ def cost_note_attributes(data):
     }
 
 
+# Tires. A set is entered once on Spritmonitor's "Tires" page; which one is on the car is worked
+# out from the tire type each fuel/charging entry is tagged with (summertires, wintertires,
+# allyeartires), and a set's distance is the sum over the entries tagged with its type, across
+# every season it was on.
+def _tire_axles(tire_set):
+    axle = tire_set.get('axle')
+    return {'front', 'rear'} if axle in (None, '', 'both') else {axle}
+def _tire_distance(tire_set):
+    try:
+        return float(tire_set.get('distance'))
+    except (ValueError, TypeError):
+        return None
+def _tire_id(tire_set):
+    try:
+        return int(tire_set.get('id'))
+    except (ValueError, TypeError):
+        return 0
+# A DOT code ends in the week and year the tire was made (e.g. "DOT 0826": week 8 of 2026).
+# Each DOT's date code is the last four-digit group before the next DOT or the end of the line.
+_DOT_LINE = re.compile(r'\bDOT\b((?:(?!\bDOT\b)[^\n])*)', re.IGNORECASE)
+_DATE_CODE = re.compile(r'\b(\d{2})(\d{2})\b')
+def tire_dot_codes(note):
+    """Valid DOT date codes in a set's note, in order (a note can list one per axle)."""
+    codes = []
+    for line in _DOT_LINE.findall(str(note or '')):  # one DOT and what follows it
+        found = _DATE_CODE.findall(line)
+        if not found: continue
+        week, year = int(found[-1][0]), int(found[-1][1])
+        if 1 <= week <= 53 and f"{week:02d}{year:02d}" not in codes:
+            codes.append(f"{week:02d}{year:02d}")
+    return codes
+def _dot_date(code):
+    """The Monday of a DOT code's week."""
+    week, year = int(code[:2]), 2000 + int(code[2:])
+    try:
+        return date.fromisocalendar(year, week, 1)
+    except ValueError:
+        return None
+def _tire_age(tire_set, today):
+    """The oldest DOT date in the note and the age in years on `today`."""
+    dates = [d for d in map(_dot_date, tire_dot_codes(tire_set.get('note'))) if d]
+    if not dates: return None, None
+    made = min(dates)
+    age = round((today - made).days / 365.25, 1) if today and today >= made else None
+    return made, age
+def _tire_set_info(tire_set, today=None):
+    install_date = _parse_sm_date(tire_set.get('install_date'))
+    remove_date = _parse_sm_date(tire_set.get('remove_date'))
+    made, age = _tire_age(tire_set, today)
+    return {
+        "name": tire_set.get('name') or None,
+        "season": tire_set.get('type') or None,
+        "axle": tire_set.get('axle') or None,
+        "install_date": install_date.isoformat() if install_date else None,
+        "remove_date": remove_date.isoformat() if remove_date else None,
+        "distance": _tire_distance(tire_set),
+        "note": tire_set.get('note') or None,
+        "dot": tire_dot_codes(tire_set.get('note')) or None,
+        "manufactured": made.isoformat() if made else None,
+        "age_years": age,
+    }
+def _entry_tire_type(entry):
+    """The tire type a fuel/charging entry is tagged with, if any."""
+    tags = str(entry.get('attributes') or '').split(',')
+    return next((t.strip() for t in tags if t.strip() in TIRE_TYPES), None)
+def _odometer_entries(data):
+    """Fuel and charging entries with an odometer reading, newest first."""
+    entries = {}
+    for entry in [*(data.get('gas_refuelings') or []), *(data.get('electric_charges') or [])]:
+        entries[entry.get('id', id(entry))] = entry
+    dated = []
+    for entry in entries.values():
+        entry_date, odometer = _parse_sm_date(entry.get('date')), _cost_note_odometer(entry)
+        if entry_date and odometer is not None:
+            dated.append((entry_date, odometer, entry))
+    return sorted(dated, key=lambda d: (d[0], d[1]), reverse=True)
+def mounted_tire_type(data):
+    """The tire type of the newest entry tagged with one: what Spritmonitor counts as on the car."""
+    return next((t for _d, _o, e in _odometer_entries(data) if (t := _entry_tire_type(e))), None)
+def get_mounted_tire_sets(data):
+    """The tire sets on the car, newest first: one per axle, or one for both.
+
+    The newest fuel entry's tire tag says which type is on; of that type, each axle has its most
+    recently fitted set (the set entered last on a tie). Without tagged entries, a set counts as
+    mounted while its remove_date, which Spritmonitor sets to the current date while the set is
+    in use, is not before the date the sets were fetched on.
+    """
+    today = data.get('tires_date')
+    tire_type = mounted_tire_type(data)
+    candidates = []
+    for tire_set in data.get('tires') or []:
+        installed = _parse_sm_date(tire_set.get('install_date'))
+        removed = _parse_sm_date(tire_set.get('remove_date'))
+        if today and installed and installed > today: continue
+        if tire_type:
+            if tire_set.get('type') != tire_type: continue
+        elif today and removed and removed < today: continue
+        candidates.append((installed, tire_set))
+    candidates.sort(key=lambda c: (c[0] or datetime.min.date(), _tire_id(c[1])), reverse=True)
+    mounted, covered = [], set()
+    for _installed, tire_set in candidates:
+        axles = _tire_axles(tire_set)
+        if axles - covered:
+            mounted.append(tire_set)
+            covered |= axles
+    return mounted
+_AXLE_ORDER = {'both': 0, 'front': 1, 'rear': 2}
+def current_tires_name(data):
+    """The mounted set's name; front / rear when the axles differ, once when they are named alike."""
+    mounted = sorted(get_mounted_tire_sets(data), key=lambda t: _AXLE_ORDER.get(t.get('axle'), 0))
+    names = []
+    for tire_set in mounted:
+        name = tire_set.get('name') or tire_set.get('type')
+        if name and name not in names: names.append(name)
+    return " / ".join(names)[:255] if names else None
+def current_tire_season(data):
+    mounted = get_mounted_tire_sets(data)
+    season = mounted[0].get('type') if mounted else None
+    return season if season in TIRE_TYPES else None
+def current_tire_distance(data):
+    mounted = get_mounted_tire_sets(data)
+    return _tire_distance(mounted[0]) if mounted else None
+def tire_set_install_odometer(data, tire_set):
+    """Where a set's distance counts from: a live odometer minus this is its total distance now.
+
+    The set's distance reaches up to the newest entry counted for it (tagged with its type, or
+    any entry when none are tagged), so that entry's odometer less the distance. Over several
+    seasons this is not where the set was fitted, but the point its whole distance runs from.
+    """
+    distance = _tire_distance(tire_set)
+    installed = _parse_sm_date(tire_set.get('install_date'))
+    removed = _parse_sm_date(tire_set.get('remove_date'))
+    if distance is None or not installed: return None
+    entries = _odometer_entries(data)
+    tagged = any(_entry_tire_type(e) for _d, _o, e in entries)
+    for entry_date, odometer, entry in entries:
+        if entry_date < installed or (removed and entry_date > removed): continue
+        if tagged and _entry_tire_type(entry) != tire_set.get('type'): continue
+        return round(odometer - distance, 1)
+    return None
+def tire_season_start_odometer(data, tire_set=None):
+    """Where this season on the mounted tires counts from: a live odometer minus this is the
+    distance since the last tire change.
+
+    The odometer of the newest entry tagged with another tire type: the change came after it.
+    A set fitted later than that (one axle re-shod mid-season) starts at its own fitting. With
+    no such entry in the fetched history, the season runs from the set's fitting.
+    """
+    tire_set = tire_set or next(iter(get_mounted_tire_sets(data)), None)
+    if not tire_set: return None
+    tire_type = tire_set.get('type')
+    change = next((o for _d, o, e in _odometer_entries(data) if (t := _entry_tire_type(e)) and t != tire_type), None)
+    fitted = tire_set_install_odometer(data, tire_set)
+    starts = [o for o in (change, fitted) if o is not None]
+    return max(starts) if starts else None
+def current_tires_install_odometer(data):
+    mounted = get_mounted_tire_sets(data)
+    return tire_set_install_odometer(data, mounted[0]) if mounted else None
+def tire_attributes(data):
+    if data.get('tires') is None: return None
+    today = data.get('tires_date')
+    mounted = get_mounted_tire_sets(data)
+    mounted_ids = {id(t) for t in mounted}
+    # Newest first; a set split per axle (same date) front before rear
+    sets = sorted(data['tires'], key=lambda t: _AXLE_ORDER.get(t.get('axle'), 0))
+    sets.sort(key=lambda t: _parse_sm_date(t.get('install_date')) or datetime.min.date(), reverse=True)
+    current = _tire_set_info(mounted[0], today) if mounted else {}
+    return {
+        **{k: current.get(k) for k in ("season", "axle", "install_date", "note")},
+        # Where the type on the car comes from: the fuel entries' tags, or the sets' dates
+        "mounted_from": "fuel_entries" if mounted_tire_type(data) else "dates",
+        # Each axle's set (both, or front then rear), with the odometer its total and this
+        # season's distance count from
+        "mounted": [
+            {**_tire_set_info(t, today), "install_odometer": tire_set_install_odometer(data, t),
+             "season_start_odometer": tire_season_start_odometer(data, t)}
+            for t in sorted(mounted, key=lambda t: _AXLE_ORDER.get(t.get('axle'), 0))
+        ],
+        # The other sets, newest first: their distance is final until they go back on
+        "unmounted": [_tire_set_info(t, today) for t in sets if id(t) not in mounted_ids],
+        "sets": [{**_tire_set_info(t, today), "mounted": id(t) in mounted_ids} for t in sets],
+    }
+
 async def async_setup_entry(hass, config_entry, async_add_entities):
     coordinator = hass.data[DOMAIN][config_entry.entry_id]
     vehicle_type = config_entry.data.get(CONF_VEHICLE_TYPE)
@@ -261,6 +445,12 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         SpritmonitorSensor(coordinator, "last_cost_entry_date", lambda d: (_parse_sm_date(e.get('date')) if (e := get_last_cost_note(d)) else None), device_class=SensorDeviceClass.DATE, attrs_fn=cost_note_attributes),
         SpritmonitorSensor(coordinator, "last_cost_entry_odometer", lambda d: (_cost_note_odometer(e) if (e := get_last_cost_note(d)) else None), device_class=SensorDeviceClass.DISTANCE, attrs_fn=cost_note_attributes),
         SpritmonitorSensor(coordinator, "last_cost_entry_note", lambda d: ((e.get('note') or None) if (e := get_last_cost_note(d)) else None), attrs_fn=cost_note_attributes),
+        # The mounted set from Spritmonitor's "Tires" page
+        SpritmonitorSensor(coordinator, "current_tires", current_tires_name, attrs_fn=tire_attributes),
+        SpritmonitorSensor(coordinator, "current_tire_season", current_tire_season, device_class=SensorDeviceClass.ENUM, options=TIRE_TYPES),
+        SpritmonitorSensor(coordinator, "current_tire_distance", current_tire_distance, device_class=SensorDeviceClass.DISTANCE, state_class=SensorStateClass.MEASUREMENT),
+        SpritmonitorSensor(coordinator, "current_tires_install_odometer", current_tires_install_odometer, device_class=SensorDeviceClass.DISTANCE),
+        SpritmonitorSensor(coordinator, "current_tires_season_start_odometer", tire_season_start_odometer, device_class=SensorDeviceClass.DISTANCE),
     ])
 
     is_combustion = vehicle_type in [VEHICLE_TYPE_COMBUSTION, VEHICLE_TYPE_PHEV]
@@ -342,6 +532,8 @@ class SpritmonitorSensor(CoordinatorEntity, SensorEntity):
         self._vehicle_id = self.coordinator.config_entry.data.get(CONF_VEHICLE_ID)
         self._attr_device_class = kwargs.get("device_class")
         self._attr_state_class = kwargs.get("state_class")
+        if kwargs.get("options"):
+            self._attr_options = kwargs["options"]
         self._attr_unique_id = f"spritmonitor_{self._vehicle_id}_{self.sensor_id}"
         self._attr_translation_key = self.sensor_id
         if self.sensor_id == "brand_model":
@@ -378,7 +570,7 @@ class SpritmonitorSensor(CoordinatorEntity, SensorEntity):
             return f"{trip_unit}/{UnitOfEnergy.KILO_WATT_HOUR}" if trip_unit else f"km/{UnitOfEnergy.KILO_WATT_HOUR}"
 
         # Common and calculated sensors
-        if self.sensor_id in ["total_distance", "last_refuel_odometer", "last_refuel_trip", "km_to_next_service", "next_service_km", "range_estimate", "full_battery_range_estimate", "last_cost_entry_odometer"]:
+        if self.sensor_id in ["total_distance", "last_refuel_odometer", "last_refuel_trip", "km_to_next_service", "next_service_km", "range_estimate", "full_battery_range_estimate", "last_cost_entry_odometer", "current_tire_distance", "current_tires_install_odometer", "current_tires_season_start_odometer"]:
             return trip_unit
         if self.sensor_id == "last_refuel_cost":
             return currency
@@ -455,5 +647,7 @@ class SpritmonitorSensor(CoordinatorEntity, SensorEntity):
             "efficiency_per_distance": "mdi:lightning-bolt-circle",
             "last_cost_entry_date": "mdi:calendar-check", "last_cost_entry_odometer": "mdi:counter",
             "last_cost_entry_note": "mdi:note-text-outline",
+            "current_tires": "mdi:tire", "current_tire_season": "mdi:weather-partly-snowy",
+            "current_tire_distance": "mdi:map-marker-distance", "current_tires_install_odometer": "mdi:counter", "current_tires_season_start_odometer": "mdi:counter",
         }
         return icons.get(base_sensor_id)

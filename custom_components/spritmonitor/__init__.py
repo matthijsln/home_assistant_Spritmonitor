@@ -3,6 +3,7 @@
 import logging
 import aiohttp
 from datetime import timedelta, datetime
+from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -27,6 +28,8 @@ from .const import (
     CONF_VEHICLE_TYPE,
     VEHICLE_TYPE_ELECTRIC,
     API_TANKS_URL_TPL,
+    API_TIRES_URL_TPL,
+    SPRITMONITOR_TIME_ZONE,
 )
 
 from .services import async_setup_services
@@ -96,6 +99,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return sorted([e for e in result if isinstance(e, dict)], key=_sm_date_key, reverse=True)
         except Exception as e:
             _LOGGER.debug("Could not fetch costs/notes: %s", e)
+            return None
+
+    async def _async_fetch_tires():
+        """Fetch the vehicle's tire sets. Optional: failures are ignored."""
+        url = API_TIRES_URL_TPL.format(vehicle_id=vehicle_id)
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                if response.status != 200:
+                    return None
+                result = await response.json()
+                if not isinstance(result, list):
+                    return None
+                return [t for t in result if isinstance(t, dict)]
+        except Exception as e:
+            _LOGGER.debug("Could not fetch tires: %s", e)
             return None
 
     async def async_update_data():
@@ -168,6 +186,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception as e:
                 _LOGGER.debug("Could not fetch reminders: %s", e)
 
+            tires = await _async_fetch_tires()
+            # The date a still-mounted set's remove_date carries; see SPRITMONITOR_TIME_ZONE
+            tires_date = datetime.now(ZoneInfo(SPRITMONITOR_TIME_ZONE)).date()
+
             costs_notes = await _async_fetch_costs_notes()
             cost_types = await _async_fetch_cost_types(costs_notes) if costs_notes else {}
 
@@ -177,7 +199,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "refuelings": refuelings, "gas_refuelings": gas_refuelings,
                 "last_gas_refueling": last_gas_refueling, "electric_charges": electric_charges,
                 "last_electric_charge": last_electric_charge, "reminders": reminders,
-                "tanks": tanks,
+                "tanks": tanks, "tires": tires, "tires_date": tires_date,
             }
         except aiohttp.ClientError as e:
             raise UpdateFailed(f"Connection error with Spritmonitor: {e}")

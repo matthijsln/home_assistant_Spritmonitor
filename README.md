@@ -96,10 +96,138 @@ template:
   - sensor:
       - name: "Distance since last service"
         state: >
-          {% set service = (state_attr('sensor.vw_golf_last_cost_entry_note', 'latest_by_type') or {}).get('Service') %}
-          {% set odometer = states('sensor.vw_golf_last_charge_refuel_odometer') | float(0) %}
+          {% set service = (state_attr('sensor.auto_bmw_330i_last_cost_entry_note', 'latest_by_type') or {}).get('Service') %}
+          {% set odometer = states('sensor.auto_bmw_330i_last_charge_refuel_odometer') | float(0) %}
           {{ (odometer - service.odometer) | round(0) if service and service.odometer and odometer else none }}
 ```
+
+#### 🛞 Tires
+Based on the sets on Spritmonitor's **Tires** page. A set is entered there once; Spritmonitor works out which set is on from the tire type each fuel/charging entry is tagged with (summer, winter, all-season), and counts a set's distance over the entries tagged with its type, across every season it was on.
+* Current Tires: the name of the mounted set (front / rear when the axles have differently named sets)
+* Current Tire Season: summer, winter or all-season tires
+* Distance on Current Tires: the set's total distance, as Spritmonitor counted it at the last entry
+* Current Tires Total Start Odometer: where that total counts from (the last entry's odometer less the total)
+* Current Tires Season Start Odometer: where this season on the tires counts from (the last entry tagged with another tire type, or the set's start if it was fitted later)
+
+Current Tires carries the mounted set's `season`, `axle`, `install_date` and `note` (where you can keep the tire size), `mounted_from` (`fuel_entries`, or `dates` when no entry is tagged with a tire type), plus:
+* `mounted`: one entry per axle (front, then rear) when the axles have different sets, each with its `install_odometer` and `season_start_odometer`
+* `unmounted`: the sets not on the car, newest first. Their `distance` is their total so far, for deciding which set to put on next.
+* `sets`: every set you entered, newest first, with its `name`, `season`, `axle`, `install_date`, `remove_date`, `distance`, `note` and whether it is `mounted`.
+
+When one axle gets new tires, Spritmonitor splits the earlier set into a front and a rear entry, so each axle has its own total. You can also split a set yourself, keeping its date, to give each axle its own note.
+
+Every set also has `dot`, `manufactured` and `age_years`, read from a DOT code in its note: Spritmonitor has no field for the tire's age, and the install date says nothing about a set bought used. Put the code from the sidewall in the note, e.g. `DOT 0826` (week 8 of 2026); with a code per axle on its own line or after its own "DOT", the oldest one counts.
+
+Distance and age help plan a change; they do not replace checking the tread depth and the rubber for cracks and hardening.
+
+The distances only move when you add an entry. If another integration knows the odometer live (here BavarianData's `sensor.car_330i_vehicle_mileage`), template sensors give them right now. The examples use a BMW 330i's entity IDs; replace them with yours:
+
+```yaml
+template:
+  - sensor:
+      - name: "Distance on current tires (total)"
+        unique_id: distance_on_current_tires_total
+        unit_of_measurement: "km"
+        device_class: distance
+        state: >
+          {% set start = states('sensor.auto_bmw_330i_current_tires_total_start_odometer') | float(none) %}
+          {% set now_km = states('sensor.car_330i_vehicle_mileage') | float(none) %}
+          {{ (now_km - start) | round(0) if none not in [start, now_km] else none }}
+      - name: "Distance on current tires (this season)"
+        unique_id: distance_on_current_tires_season
+        unit_of_measurement: "km"
+        device_class: distance
+        state: >
+          {% set start = states('sensor.auto_bmw_330i_current_tires_season_start_odometer') | float(none) %}
+          {% set now_km = states('sensor.car_330i_vehicle_mileage') | float(none) %}
+          {{ (now_km - start) | round(0) if none not in [start, now_km] else none }}
+```
+
+<details>
+<summary>Per axle: total and this season's distance on the front and rear tires</summary>
+
+Each axle takes `install_odometer` (total) or `season_start_odometer` (this season) from the `mounted` entry for that axle, or for `both`:
+
+```yaml
+template:
+  - sensor:
+      - name: "Distance on front tires (total)"
+        unique_id: distance_on_front_tires_total
+        unit_of_measurement: "km"
+        device_class: distance
+        state: >
+          {% set ns = namespace(start=none) %}
+          {% for m in state_attr('sensor.auto_bmw_330i_current_tires', 'mounted') or [] %}
+            {% if ns.start is none and m.axle in ['front', 'both', none] %}{% set ns.start = m.install_odometer %}{% endif %}
+          {% endfor %}
+          {% set now_km = states('sensor.car_330i_vehicle_mileage') | float(none) %}
+          {{ (now_km - ns.start) | round(0) if ns.start is number and now_km is number else none }}
+      - name: "Distance on rear tires (total)"
+        unique_id: distance_on_rear_tires_total
+        unit_of_measurement: "km"
+        device_class: distance
+        state: >
+          {% set ns = namespace(start=none) %}
+          {% for m in state_attr('sensor.auto_bmw_330i_current_tires', 'mounted') or [] %}
+            {% if ns.start is none and m.axle in ['rear', 'both', none] %}{% set ns.start = m.install_odometer %}{% endif %}
+          {% endfor %}
+          {% set now_km = states('sensor.car_330i_vehicle_mileage') | float(none) %}
+          {{ (now_km - ns.start) | round(0) if ns.start is number and now_km is number else none }}
+      - name: "Distance on front tires (this season)"
+        unique_id: distance_on_front_tires_season
+        unit_of_measurement: "km"
+        device_class: distance
+        state: >
+          {% set ns = namespace(start=none) %}
+          {% for m in state_attr('sensor.auto_bmw_330i_current_tires', 'mounted') or [] %}
+            {% if ns.start is none and m.axle in ['front', 'both', none] %}{% set ns.start = m.season_start_odometer %}{% endif %}
+          {% endfor %}
+          {% set now_km = states('sensor.car_330i_vehicle_mileage') | float(none) %}
+          {{ (now_km - ns.start) | round(0) if ns.start is number and now_km is number else none }}
+      - name: "Distance on rear tires (this season)"
+        unique_id: distance_on_rear_tires_season
+        unit_of_measurement: "km"
+        device_class: distance
+        state: >
+          {% set ns = namespace(start=none) %}
+          {% for m in state_attr('sensor.auto_bmw_330i_current_tires', 'mounted') or [] %}
+            {% if ns.start is none and m.axle in ['rear', 'both', none] %}{% set ns.start = m.season_start_odometer %}{% endif %}
+          {% endfor %}
+          {% set now_km = states('sensor.car_330i_vehicle_mileage') | float(none) %}
+          {{ (now_km - ns.start) | round(0) if ns.start is number and now_km is number else none }}
+```
+
+</details>
+
+<details>
+<summary>Dashboard card: each axle's tires with age and note, and the sets not mounted</summary>
+
+A Markdown card with this content shows each axle's set with its age and note, then the other sets with their distance and age:
+
+```jinja
+{% set axles = {'front': 'Front', 'rear': 'Rear'} %}
+{% set seasons = {'summertires': 'Summer tires', 'wintertires': 'Winter tires', 'allyeartires': 'All-season tires'} %}
+{% macro age(t) %}{% if t.age_years is not none %} · {{ ('%.1f' | format(t.age_years)) }} years (DOT {{ t.dot | join(', ') }}){% else %} · age unknown{% endif %}{% endmacro %}
+{% set a = states.sensor.auto_bmw_330i_current_tires.attributes if states.sensor.auto_bmw_330i_current_tires else {} %}
+{% for t in a.mounted or [] %}
+**{{ axles.get(t.axle, 'Front and rear') }}:** {{ t.name or '—' }}{{ age(t) }}{% if t.note %}  
+{{ t.note | replace('\r\n', '\n') | replace('\n', '  \n') }}{% endif %}
+
+{% else %}
+No tires known.
+
+{% endfor %}
+{% if a.unmounted %}
+#### Not mounted
+{% for t in a.unmounted -%}
+- **{{ seasons.get(t.season, t.season) }}** {{ axles.get(t.axle, 'front and rear') | lower }}: {{ t.name or '—' }} · {{ '{:,.0f}'.format(t.distance or 0) }} km{{ age(t) }}
+{% endfor -%}
+{% endif %}
+```
+
+</details>
+
+The tire sets come from an endpoint Spritmonitor's website uses but has not published in its API description, so these sensors stay unknown if it changes.
 
 ---
 

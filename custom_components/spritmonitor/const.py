@@ -32,6 +32,13 @@ TOKEN_URL = "https://www.spritmonitor.de/de/mein_account/passwort_aendern.html"
 API_FUELINGS_URL_TPL = f"{API_BASE_URL}/vehicle/{{vehicle_id}}/fuelings.json"
 # Per-tank lifetime totals, incl. costsum / costtripsum used for the cost per distance sensors
 API_TANKS_URL_TPL = f"{API_BASE_URL}/vehicle/{{vehicle_id}}/tanks.json"
+# The vehicle's tire sets (the website's "Tires" page). Not in the published OpenAPI description
+# (1.2.0), so it is fetched as optional: the tire sensors stay unknown if it ever goes away.
+API_TIRES_URL_TPL = f"{API_BASE_URL}/vehicle/{{vehicle_id}}/tires.json"
+# A mounted set's remove_date is the current date on Spritmonitor's servers, so "today" is
+# taken in their time zone, at the moment the sets are fetched.
+SPRITMONITOR_TIME_ZONE = "Europe/Berlin"
+TIRE_TYPES = ["summertires", "wintertires", "allyeartires"]
 
 # Tank fuelsorttype ids (see tank schema in the Spritmonitor API)
 TANK_TYPE_ELECTRICITY = 5
